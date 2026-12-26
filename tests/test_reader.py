@@ -103,7 +103,7 @@ def test_a_mesh_is_read_at_the_chosen_level(tmp_path, monkeypatch):
     (mesh / "meta.json").write_text('{"scale": [0.25, 0.25]}')
     seen = {}
 
-    def fake(args, stacks, ok):
+    def fake(args, stacks, ok, *_):
         seen["stack"] = stacks[1.0]
         return {False: np.ones(ok.shape, np.float32)}
 
@@ -198,7 +198,7 @@ def test_a_wrong_mesh_scale_is_measured_instead(tmp_path, monkeypatch):
     (tmp_path / "meta.json").write_text('{"scale": [20, 20]}')
     zarr.save_array(str(tmp_path / "scan.zarr"), np.ones((60, 260, 260), np.uint8))
     seen = {}
-    monkeypatch.setattr(cli, "read", lambda args, stacks, ok: seen.update(size=ok.shape, direction=args.direction) or {})
+    monkeypatch.setattr(cli, "read", lambda args, stacks, ok, *_: seen.update(size=ok.shape, direction=args.direction) or {})
     cli.main(["read-tifxyz", "--tifxyz", str(tmp_path), "--zarr", str(tmp_path / "scan.zarr"), "--ckpt", "x", "--out", "x.png", "--direction", "both", "--device", "cpu"])
     assert seen == {"size": (240, 240), "direction": "both"}
 
@@ -235,21 +235,75 @@ def test_the_reverse_reading_takes_no_copy_of_the_page(monkeypatch):
         assert np.shares_memory(seen[-1], stack) and np.array_equal(seen[-1], stack[::-1] if reverse else stack)
 
 
-@pytest.mark.parametrize("size", [1, 2, 4, 9])
-def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, size):
-    from reader_v5 import infer
-    monkeypatch.setattr(infer, "TILE", 32)
-    seen = []
+def test_opening_a_scan_is_tried_again(monkeypatch):
+    waits, calls, level = [], [], np.zeros((4, 4, 4), np.uint8)
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
 
-    class Model:
-        def side(self, x):
-            seen.append(len(x))
-            return x[:, 0, 0].mean((1, 2))
+    def answers(*given):
+        waits.clear(), calls.clear()
+        def fake(path, mode):
+            calls.append(path)
+            got = given[min(len(calls), len(given)) - 1]
+            if isinstance(got, Exception):
+                raise got
+            return got
+        monkeypatch.setattr(cli.zarr, "open", fake)
 
-    stack = np.random.default_rng(8).integers(1, 255, (LAYERS, 96, 96), np.uint8)
-    got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
-    assert max(seen) <= size and sum(seen) == 18
-    assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))
+    class Dropped(dict):
+        def __getitem__(self, name):
+            raise ConnectionError("getaddrinfo failed")
+
+    url, dead = "https://host/scan.zarr", ConnectionError("getaddrinfo failed")
+    answers(dead, Dropped(), {"2": level})          # the folder or the level can be the one that drops
+    assert cli.open_array(url, 2) is level and waits == [1, 3]
+    answers(dead, level)
+    assert cli.open_array(url) is level and waits == [1]
+    answers(dead)
+    with pytest.raises(ConnectionError):
+        cli.open_array(url)
+    assert waits == [1, 3, 10, 30] and len(calls) == 5
+    for path, given, error in ((url, FileNotFoundError("no scan"), FileNotFoundError), (url, {"0": level}, KeyError), ("scan.zarr", dead, ConnectionError)):
+        answers(given)          # nothing there, or a local folder: no waiting
+        with pytest.raises(error):
+            cli.open_array(path, 9)
+        assert not waits and len(calls) == 1
+    answers(level)
+    with pytest.raises(SystemExit, match="all levels"):
+        cli.open_array(url, 1)
+    assert not waits
+
+
+@pytest.mark.parametrize("error", [ValueError("cannot decode"), KeyError("codec"), MemoryError(), FileNotFoundError("gone"), PermissionError("no")])
+def test_errors_that_stay_are_not_tried_again(monkeypatch, error):
+    class Broken:
+        def __getitem__(self, at):
+            raise error
+
+    def broken(path, mode):
+        raise error
+
+    waits = []
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    monkeypatch.setattr(cli.zarr, "open", broken)
+    for work in (lambda: cli.load_box(Broken(), (0, 0, 0), (5, 5, 5)), lambda: cli.open_array("https://host/scan.zarr")):
+        with pytest.raises(type(error)):
+            work()
+    assert not waits
+
+
+@pytest.mark.parametrize("status, again", [(429, True), (503, True), (403, False), (401, False)])
+def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
+    aiohttp = pytest.importorskip("aiohttp")
+
+    class Answer:
+        def __getitem__(self, at):
+            raise aiohttp.ClientResponseError(None, (), status=status)
+
+    waits = []
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    with pytest.raises(aiohttp.ClientResponseError):
+        cli.load_box(Answer(), (0, 0, 0), (5, 5, 5))
+    assert waits == ([1, 3, 10, 30] if again else [])
 
 
 def test_every_way_in_reads_the_same_number_of_tiles_at_once(monkeypatch):
@@ -283,3 +337,20 @@ def test_small_chunks_leave_no_gap_between_the_layers(chunks, views):
         at = [zyx + (d - LAYERS // 2) * v * nrm for d in range(LAYERS)]
         want = cli.scipy.ndimage.map_coordinates(vol.astype(np.float32), np.clip(np.stack(at), 0, np.array(vol.shape) - 1).transpose(3, 0, 1, 2), order=1)
         assert np.abs(got[v] - want).max() <= 0.51
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 9])
+def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, size):
+    from reader_v5 import infer
+    monkeypatch.setattr(infer, "TILE", 32)
+    seen = []
+
+    class Model:
+        def side(self, x):
+            seen.append(len(x))
+            return x[:, 0, 0].mean((1, 2))
+
+    stack = np.random.default_rng(8).integers(1, 255, (LAYERS, 96, 96), np.uint8)
+    got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
+    assert max(seen) <= size and sum(seen) == 18
+    assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))

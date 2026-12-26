@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import itertools
 import json
 import os
+import socket
 import threading
 import time
 from collections import Counter
@@ -23,6 +25,7 @@ from .network import LAYERS, load_reader
 
 BASE_UM = 8.64
 SURE = 0.12          # smallest gap between the two layer-order scores that counts as a decision
+WAITS = (1, 3, 10, 30, 0)        # seconds before an online read is tried again, 0 gives up
 
 
 def to_u8(a: np.ndarray) -> np.ndarray:
@@ -34,17 +37,43 @@ def to_u8(a: np.ndarray) -> np.ndarray:
     raise SystemExit(f"the scan holds {a.dtype} values, V5 needs the grey values as uint8 or uint16")
 
 
+def transient(e: BaseException) -> bool:
+    """A dropped connection or an overloaded server, which may work a moment later. Any other error would only come back."""
+    import aiohttp      # only online scans need it
+
+    if isinstance(e, aiohttp.ClientResponseError):
+        return e.status in (408, 429) or e.status >= 500
+    if isinstance(e, FileNotFoundError):        # how fsspec's info reports every failure
+        return e.__cause__ is not None and transient(e.__cause__)
+    return isinstance(e, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError, TimeoutError, asyncio.TimeoutError, socket.gaierror))
+
+
+def persist(work):
+    """work(), tried again while the connection is the trouble."""
+    for wait in WAITS:
+        try:
+            return work()
+        except Exception as e:
+            if not wait or not transient(e):
+                raise
+            time.sleep(wait)
+
+
 def open_array(path: str, level: int = 0):
+    """One level of a scan. Online scans: a dropped connection is tried again, a scan or level that is not there fails at once."""
     try:
         import volcomp_zarr  # noqa: F401  (registers the volcomp codec when it is installed)
     except ImportError:
         pass
-    z = zarr.open(path, mode="r")
-    if hasattr(z, "shape"):
-        if level:
-            raise SystemExit("--level needs the folder that holds all levels of the scan, not a single level")
-        return z
-    return z[str(level)]
+
+    def look():
+        z = zarr.open(path, mode="r")
+        return (z, True) if hasattr(z, "shape") else (z[str(level)], False)
+
+    z, single = persist(look) if "://" in path else look()
+    if single and level:
+        raise SystemExit("--level needs the folder that holds all levels of the scan, not a single level")
+    return z
 
 
 def load_mesh(folder: Path) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -84,13 +113,7 @@ def upsample_mesh(zyx, nrm, ok, up: int):
 
 def load_box(arr, lo, hi) -> np.ndarray:
     """Part of the scan as uint8. Online scans: a dropped connection is tried again before giving up."""
-    for wait in (1, 3, 10, 30, 0):
-        try:
-            return to_u8(np.asarray(arr[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]))
-        except Exception:
-            if not wait:
-                raise
-            time.sleep(wait)
+    return persist(lambda: to_u8(np.asarray(arr[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]])))
 
 
 def _coords(p, n, views, limit):
