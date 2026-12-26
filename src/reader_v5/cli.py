@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -25,6 +26,7 @@ from .network import LAYERS, load_reader
 
 BASE_UM = 8.64
 SURE = 0.12          # smallest gap between the two layer-order scores that counts as a decision
+MESH = ("x.tif", "y.tif", "z.tif", "meta.json", "mask.tif", "unfinished")        # the files of a mesh. The mask is optional, the last one is there only while --refine-tifxyz replaces the others
 WAITS = (1, 3, 10, 30, 0)        # seconds before an online read is tried again, 0 gives up
 
 
@@ -77,6 +79,8 @@ def open_array(path: str, level: int = 0):
 
 
 def load_mesh(folder: Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    if (folder / "unfinished").exists():
+        raise SystemExit(f"{folder} mixes two meshes: the reader was stopped while it replaced one. Write it again with --refine-tifxyz")
     meta = json.loads((folder / "meta.json").read_text()) if (folder / "meta.json").exists() else {}
     zyx = np.stack([tifffile.imread(folder / f"{k}.tif").astype(np.float32) for k in "zyx"], -1)
     ok = np.isfinite(zyx).all(-1) & (zyx >= 0).all(-1) & (zyx > 0).any(-1)      # empty vertices are negative or all zero
@@ -255,8 +259,11 @@ def save_map(path: Path, m: np.ndarray) -> None:
     u8 = np.clip(np.round(m * 255), 0, 255).astype(np.uint8)
     if path.suffix.lower() in (".tif", ".tiff"):
         tifffile.imwrite(path, u8)
-    elif not cv2.imwrite(str(path), u8):
-        raise SystemExit(f"could not write {path}")
+    else:
+        ok, data = cv2.imencode(path.suffix, u8)
+        if not ok:
+            raise SystemExit(f"could not write {path}")
+        data.tofile(path)       # cv2.imwrite spoils names that are not ASCII on Windows
 
 
 def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=None) -> dict[bool, np.ndarray]:
@@ -340,12 +347,47 @@ def read_tifxyz(args) -> None:
         new[ok] = (new[ok] + 0.5) * f - 0.5
         dst = Path(args.refine_tifxyz)
         dst.mkdir(parents=True, exist_ok=True)
-        for k, name in enumerate("zyx"):
-            tifffile.imwrite(dst / f"{name}.tif", new[..., k].astype(np.float32))
-        if (folder / "mask.tif").exists():
-            tifffile.imwrite(dst / "mask.tif", tifffile.imread(folder / "mask.tif"))
-        (dst / "meta.json").write_text(json.dumps({**meta, "refined_by": "reader-v5"}, indent=2))
+        names = MESH[: 5 if (folder / "mask.tif").exists() else 4]
+        with tempfile.TemporaryDirectory(dir=dst) as tmp:       # a stop while the files are written leaves the earlier mesh as it was
+            for k, name in enumerate("zyx"):
+                tifffile.imwrite(Path(tmp) / f"{name}.tif", new[..., k].astype(np.float32))
+            if "mask.tif" in names:
+                tifffile.imwrite(Path(tmp) / "mask.tif", tifffile.imread(folder / "mask.tif"))
+            (Path(tmp) / "meta.json").write_text(json.dumps({**meta, "refined_by": "reader-v5"}, indent=2))
+            (dst / "unfinished").touch()        # from here to its removal the folder mixes two meshes, load_mesh refuses it
+            (dst / "mask.tif").unlink(missing_ok=True)
+            for name in names:
+                os.replace(Path(tmp) / name, dst / name)
+            (dst / "unfinished").unlink()
         print(f"wrote {dst} (median shift {np.median(np.abs(dz[ok])) * f:.2f} voxels)")
+
+
+def real(f) -> str:
+    """One name for each file, also where a and A are the same file."""
+    return os.path.normcase(Path(f).resolve())
+
+
+def written(args) -> list[str]:
+    """Every file a reading may write."""
+    out, mesh = Path(args.out).resolve(), getattr(args, "refine_tifxyz", None)
+    maps = [out] + [out.with_name(f"{out.stem}_{side}{out.suffix}") for side in ("forward", "reverse")]
+    return [real(f) for f in maps + [m.with_name(m.stem + "_offset.tif") for m in maps] + ([Path(mesh) / name for name in MESH] if mesh else [])]
+
+
+def overwritten(names, args, *others) -> str | None:
+    """The first of these file names that is something the reading needs, or lies in its scan."""
+    scan = args.sv if args.cmd == "read-sv" else args.zarr
+    read = {real(f) for f in [*others, args.ckpt, *([] if args.cmd == "read-sv" else [Path(args.tifxyz) / name for name in MESH])]}
+    return next((n for n in names if n in read or "://" not in scan and real(scan) in (n, *map(str, Path(n).parents))), None)
+
+
+def check_names(args, *others) -> None:
+    """Refuses a reading that would write over its own files or over what it reads."""
+    names = written(args)
+    if len({*names}) < len(names):
+        raise SystemExit(f"--out {args.out} is a file of the mesh that --refine-tifxyz writes: give it another name")
+    if clash := overwritten(names, args, *others):
+        raise SystemExit(f"this reading would write over {clash}, which it reads: give it another --out or --refine-tifxyz")
 
 
 def positive(text: str) -> float:
@@ -382,6 +424,7 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--device", help="cuda or cpu (default: the GPU when PyTorch sees one)")
         p.add_argument("--save-offset", action="store_true", help="also save the auto-focus offset map, in layers of the volume (read-sv) or voxels of the scan (read-tifxyz)")
     args = ap.parse_args(argv)
+    check_names(args)
     if args.device is None:
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
         if args.device == "cpu":
