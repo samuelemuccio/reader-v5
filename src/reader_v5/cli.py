@@ -45,6 +45,8 @@ def transient(e: BaseException) -> bool:
     """A dropped connection or an overloaded server, which may work a moment later. Any other error would only come back."""
     import aiohttp      # only online scans need it
 
+    if group := getattr(e, "exceptions", ()):       # zarr reads the pieces of a shard together, and their errors come in a group
+        return all(map(transient, group))
     if isinstance(e, aiohttp.ClientResponseError):
         return e.status in (408, 429) or e.status >= 500
     if isinstance(e, FileNotFoundError):        # how fsspec's info reports every failure

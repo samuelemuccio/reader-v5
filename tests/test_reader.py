@@ -322,6 +322,26 @@ def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
     assert waits == ([1, 3, 10, 30] if again else [])
 
 
+def test_errors_that_come_in_a_group_are_judged_one_by_one(monkeypatch):
+    class Group(Exception):         # zarr reads the pieces of a shard together and raises an ExceptionGroup, which Python 3.10 has not
+        def __init__(self, *errors):
+            self.exceptions = errors
+
+    class Broken:
+        def __init__(self, error):
+            self.error = error
+        def __getitem__(self, at):
+            raise self.error
+
+    drop, waits = ConnectionError("server disconnected"), []
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    for error, again in ((Group(drop), True), (Group(Group(drop), TimeoutError()), True), (Group(drop, ValueError("cannot decode")), False), (Group(), False)):
+        waits.clear()
+        with pytest.raises(Group):
+            cli.load_box(Broken(error), (0, 0, 0), (5, 5, 5))
+        assert waits == ([1, 3, 10, 30] if again else [])
+
+
 def test_the_table_of_a_sharded_scan_is_fetched_once():
     from zarr.abc.store import SuffixByteRequest
     from zarr.storage import MemoryStore, WrapperStore
