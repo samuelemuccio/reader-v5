@@ -102,13 +102,25 @@ def mesh_normals(zyx: np.ndarray, ok: np.ndarray) -> np.ndarray:
     return n.astype(np.float32)
 
 
+class Fine:
+    """scipy.ndimage.zoom(a, up, order=1) for each of the 3 components, worked out only where it is asked for: whole it takes 12 bytes for every pixel of the page."""
+
+    def __init__(self, a: np.ndarray, up: int, unit: bool = False):
+        self.a, self.unit, self.shape = a, unit, (a.shape[0] * up, a.shape[1] * up, 3)
+
+    def __getitem__(self, at) -> np.ndarray:
+        q = np.meshgrid(*(np.arange(*s.indices(n)) * ((m - 1) / (n - 1)) for s, n, m in zip(at, self.shape, self.a.shape)), indexing="ij")
+        out = np.stack([scipy.ndimage.map_coordinates(self.a[..., k], q, order=1) for k in range(3)], -1)
+        if self.unit:
+            size = np.linalg.norm(out, axis=-1, keepdims=True)
+            out = np.where(size > 1e-6, out / np.maximum(size, 1e-6), 0)
+        return out
+
+
 def upsample_mesh(zyx, nrm, ok, up: int):
     if up == 1:
         return zyx, nrm, ok
-    big = lambda a: np.stack([scipy.ndimage.zoom(a[..., k], up, order=1) for k in range(3)], -1)
-    n = big(fill_empty(nrm, ok))
-    size = np.linalg.norm(n, axis=-1, keepdims=True)
-    return big(fill_empty(zyx, ok)), np.where(size > 1e-6, n / np.maximum(size, 1e-6), 0), scipy.ndimage.zoom(ok.astype(np.float32), up, order=1) > 0.999
+    return Fine(fill_empty(zyx, ok), up), Fine(fill_empty(nrm, ok), up, unit=True), scipy.ndimage.zoom(ok.astype(np.float32), up, order=1) > 0.999
 
 
 def load_box(arr, lo, hi) -> np.ndarray:
@@ -144,24 +156,19 @@ def _touched(p, n, views, chunk, limit) -> set[tuple[int, int, int]]:
 
 
 def sample_layers(arr, zyx: np.ndarray, nrm: np.ndarray, ok: np.ndarray, block: int = 64, views=(1.0,), *,
-                  downloads: int = 32, workers: int | None = None, max_live: int = 1024) -> dict[float, np.ndarray]:
+                  downloads: int = 32, workers: int | None = None, max_live: int = 512) -> dict[float, np.ndarray]:
     """21 layers along the normals for every depth view, from one load of the scan.
 
     A sheet is thin and tilted, so the bounding box of a page block is mostly chunks the sheet never touches, and neighbouring
     blocks share chunks. The chunks a tile really needs are worked out first; each is fetched once, shared, and dropped after
     its last use.
 
-    downloads: parallel requests. max_live: chunks kept in memory before new ones are requested (1024 of 128^3 uint8 = 2 GB).
+    downloads: parallel requests. max_live: chunks kept in memory before new ones are requested (512 of 128^3 uint8 = 1 GB).
     """
     views = tuple(views)
     h, w = ok.shape
     out = {v: np.zeros((LAYERS, h, w), np.uint8) for v in views}
     limit = np.array(arr.shape)
-    inside = ((zyx[ok] >= 0) & (zyx[ok] < limit)).all(-1)
-    if not inside.any():
-        raise SystemExit("the mesh lies outside this scan: check that mesh, scan and --level belong together")
-    if inside.mean() < 0.9:
-        print(f"warning: {1 - inside.mean():.0%} of the mesh lies outside this scan")
     chunk = np.array(getattr(arr, "chunks", None) or (128, 128, 128))
     chunk = np.where(chunk > 512, 128, chunk)
     ys, xs = range(0, h, block), range(0, w, block)
@@ -175,10 +182,16 @@ def sample_layers(arr, zyx: np.ndarray, nrm: np.ndarray, ok: np.ndarray, block: 
     def plan(yx):
         at = np.s_[yx[0]:yx[0] + block, yx[1]:yx[1] + block]
         got = points(at)
-        return (at, _touched(got[1], got[2], views, chunk, limit)) if got else None
+        return (at, _touched(got[1], got[2], views, chunk, limit), ((got[1] >= 0) & (got[1] < limit)).all(-1).sum()) if got else None
 
     with ThreadPoolExecutor(workers) as pool:
         jobs = [j for j in pool.map(plan, tiles, chunksize=8) if j]
+    inside = sum(j[2] for j in jobs) / max(1, np.count_nonzero(ok))
+    if not inside:
+        raise SystemExit("the mesh lies outside this scan: check that mesh, scan and --level belong together")
+    if inside < 0.9:
+        print(f"warning: {1 - inside:.0%} of the mesh lies outside this scan")
+    jobs = [j[:2] for j in jobs]
     left = Counter(c for _, need in jobs for c in need)
     live, lock = {}, threading.Lock()
 

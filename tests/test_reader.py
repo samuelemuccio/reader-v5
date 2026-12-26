@@ -225,6 +225,22 @@ def test_a_dropped_connection_is_tried_again(monkeypatch):
         cli.load_box(Dead(), (0, 0, 0), (5, 5, 5))
 
 
+@pytest.mark.parametrize("shape, up", [((13, 9), 20), ((40, 31), 3), ((2, 57), 7)])
+def test_a_part_of_the_fine_mesh_is_the_same_as_the_whole(shape, up):
+    from scipy.ndimage import zoom
+    rng = np.random.default_rng(5)
+    zyx, nrm = rng.uniform(0, 6000, (*shape, 3)).astype(np.float32), rng.normal(size=(*shape, 3)).astype(np.float32)
+    whole = [np.stack([zoom(a[..., k], up, order=1) for k in range(3)], -1) for a in (zyx, nrm)]
+    size = np.linalg.norm(whole[1], axis=-1, keepdims=True)
+    whole[1] = np.where(size > 1e-6, whole[1] / np.maximum(size, 1e-6), 0)
+    parts = cli.upsample_mesh(zyx, nrm, np.ones(shape, bool), up)
+    h, w = whole[0].shape[:2]
+    for a, b in zip(whole, parts):
+        assert b.shape == a.shape and b[:h, :w].dtype == a.dtype
+        for at in (np.s_[:h, :w], np.s_[3:h - 1, 5:12], np.s_[h - 9:h + 40, w - 4:w + 40]):          # a tile at the border runs past it
+            assert np.array_equal(b[at], a[at])
+
+
 def test_the_reverse_reading_takes_no_copy_of_the_page(monkeypatch):
     from reader_v5 import infer
     stack = np.random.default_rng(3).integers(0, 255, (LAYERS, 40, 50), np.uint8)
