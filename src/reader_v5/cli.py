@@ -20,6 +20,8 @@ import scipy      # scipy.ndimage takes half a second to load and read-sv never 
 import tifffile
 import torch
 import zarr
+from zarr.abc.store import SuffixByteRequest
+from zarr.storage import FsspecStore, WrapperStore
 
 from .infer import BATCH, find_direction, read_slab
 from .network import LAYERS, load_reader
@@ -61,6 +63,25 @@ def persist(work):
             time.sleep(wait)
 
 
+class Tables(WrapperStore):
+    """A sharded scan ends each file with the table of its pieces, and zarr asks for the table again with every piece. Here it is fetched once."""
+
+    def __init__(self, store):
+        super().__init__(store)
+        self.tables = {}
+
+    async def get(self, key, prototype, byte_range=None):
+        if not isinstance(byte_range, SuffixByteRequest):
+            return await super().get(key, prototype, byte_range)
+        if key not in self.tables:
+            self.tables[key] = asyncio.ensure_future(super().get(key, prototype, byte_range))       # shared at once: many pieces ask together
+        try:
+            return await asyncio.shield(self.tables[key])
+        except Exception:
+            self.tables.pop(key, None)      # persist() asks again
+            raise
+
+
 def open_array(path: str, level: int = 0):
     """One level of a scan. Online scans: a dropped connection is tried again, a scan or level that is not there fails at once."""
     try:
@@ -69,7 +90,7 @@ def open_array(path: str, level: int = 0):
         pass
 
     def look():
-        z = zarr.open(path, mode="r")
+        z = zarr.open(Tables(FsspecStore.from_url(path, read_only=True)) if "://" in path else path, mode="r")
         return (z, True) if hasattr(z, "shape") else (z[str(level)], False)
 
     z, single = persist(look) if "://" in path else look()

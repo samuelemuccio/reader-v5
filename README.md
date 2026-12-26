@@ -72,6 +72,9 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
   not the same, so check anything that matters with the normal reading.
 - **Compressed scans:** the [volcomp copies](https://dl.ash2txt.org/community-uploads/forrest/volcomp/) by Forrest need the
   `volcomp-zarr` package from [volume-compressor](https://github.com/SuperOptimizer/volume-compressor/tree/HEAD/python).
+- **Smaller downloads:** the public bucket also holds lossless copies of the scans, named like the scan with
+  `-fast-q1-c64-v0.3.2.vcd3d.zarr` at the end. They need Python 3.12 or newer and `pip install "vc-delta3d[zarr]"`, and give the same layers with a quarter
+  to a sixth of the download. Some new scans exist only in this form.
 - **The original network:** on an NVIDIA GPU the commands run it with faster kernels, and a grey level can round differently. `--plain`
   runs it as it was published.
 - **Layer order:** V5 finds it by itself. When it is not sure it saves both readings, so you can keep the one that shows letters.

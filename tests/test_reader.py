@@ -322,6 +322,29 @@ def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
     assert waits == ([1, 3, 10, 30] if again else [])
 
 
+def test_the_table_of_a_sharded_scan_is_fetched_once():
+    from zarr.abc.store import SuffixByteRequest
+    from zarr.storage import MemoryStore, WrapperStore
+    asked = []
+
+    class Counting(WrapperStore):
+        async def get(self, key, prototype, byte_range=None):
+            if isinstance(byte_range, SuffixByteRequest):
+                asked.append(key)
+                if len(asked) == 1:
+                    raise ConnectionError("dropped")
+            return await super().get(key, prototype, byte_range)
+
+    level, store = np.random.default_rng(0).integers(0, 255, (32, 32, 32), np.uint8), MemoryStore()
+    zarr.create_array(store, data=level, chunks=(8, 8, 8), shards=(16, 16, 32))
+    scan = zarr.open(cli.Tables(Counting(store)), mode="r")
+    with pytest.raises(ConnectionError):
+        scan[:8, :8, :8]        # a dropped table is not kept
+    pieces = [scan[z:z + 8, y:y + 8, x:x + 8] for z in range(0, 32, 8) for y in range(0, 32, 8) for x in range(0, 32, 8)]
+    assert np.array_equal(np.stack(pieces).reshape(4, 4, 4, 8, 8, 8).transpose(0, 3, 1, 4, 2, 5).reshape(level.shape), level)
+    assert np.array_equal(scan[:], level) and len(asked) == 5 and len(set(asked)) == 4
+
+
 def test_a_surface_volume_is_opened_once(tmp_path, monkeypatch):
     zarr.save_array(str(tmp_path / "sv.zarr"), np.full((21, 40, 40), 9, np.uint8))
     opened, real = [], cli.open_array
