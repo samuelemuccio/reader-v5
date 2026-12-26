@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import threading
@@ -114,7 +115,8 @@ def _touched(p, n, views, chunk, limit) -> set[tuple[int, int, int]]:
     split = (a != b).any(0)
     if split.any():
         a, b = a[:, split], b[:, split]
-        keys += [np.unique(key([(b if k >> i & 1 else a)[i] for i in range(3)])) for k in range(1, 8)]
+        steps = itertools.product(*(range(s + 1) for s in (b - a).max(1)))         # small chunks: whole ones can lie between both ends
+        keys += [np.unique(key([np.minimum(a[i] + s[i], b[i]) for i in range(3)])) for s in steps if any(s)]
     return {(int(k // (grid[1] * grid[2])), int(k // grid[2] % grid[1]), int(k % grid[2])) for k in np.unique(np.concatenate(keys))}
 
 

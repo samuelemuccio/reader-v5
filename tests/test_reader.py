@@ -262,3 +262,24 @@ def test_every_way_in_reads_the_same_number_of_tiles_at_once(monkeypatch):
     assert seen == [infer.BATCH] * 2 == [3, 3]
     for f in (infer.read_slab, infer.find_direction):
         assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH
+
+
+@pytest.mark.parametrize("chunks", [(4, 8, 8), (1, 1, 1), (3, 5, 64), (128, 128, 128)])
+@pytest.mark.parametrize("views", [(1.0,), (1.5,), (1.0, 1.5), (4.0,)])
+def test_small_chunks_leave_no_gap_between_the_layers(chunks, views):
+    vol = np.random.default_rng(6).integers(1, 255, (100, 40, 40), np.uint8)
+
+    class Scan:
+        shape = vol.shape
+        __getitem__ = lambda self, box: vol[box]
+
+    arr = Scan()
+    arr.chunks = chunks
+    y, x = np.mgrid[12:20, 12:20].astype(np.float32)
+    zyx, ok = np.stack([np.full_like(x, 50.3), y, x], -1), np.ones(x.shape, bool)
+    nrm = np.broadcast_to(np.float32([0.8, 0.6, 0]), zyx.shape)
+    got = cli.sample_layers(arr, zyx, nrm, ok, views=views)
+    for v in views:
+        at = [zyx + (d - LAYERS // 2) * v * nrm for d in range(LAYERS)]
+        want = cli.scipy.ndimage.map_coordinates(vol.astype(np.float32), np.clip(np.stack(at), 0, np.array(vol.shape) - 1).transpose(3, 0, 1, 2), order=1)
+        assert np.abs(got[v] - want).max() <= 0.51
