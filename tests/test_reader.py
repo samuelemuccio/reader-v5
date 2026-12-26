@@ -322,16 +322,14 @@ def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
     assert waits == ([1, 3, 10, 30] if again else [])
 
 
-def test_every_way_in_reads_the_same_number_of_tiles_at_once(monkeypatch):
-    """The command line and the Python function share one default."""
-    seen = []
-    for name in ("read_sv", "read_tifxyz"):
-        monkeypatch.setattr(cli, name, lambda args: seen.append(args.batch_size))
-    for cmd in (["read-sv", "--sv", "s"], ["read-tifxyz", "--tifxyz", "t", "--zarr", "z"]):
-        cli.main([*cmd, "--ckpt", "c", "--out", "o", "--device", "cpu"])
-    assert seen == [infer.BATCH] * 2 == [3, 3]
-    for f in (infer.read_slab, infer.find_direction):
-        assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH
+def test_a_surface_volume_is_opened_once(tmp_path, monkeypatch):
+    zarr.save_array(str(tmp_path / "sv.zarr"), np.full((21, 40, 40), 9, np.uint8))
+    opened, real = [], cli.open_array
+    monkeypatch.setattr(cli, "open_array", lambda *a: opened.append(a) or real(*a))
+    monkeypatch.setattr(cli, "load_reader", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "read_slab", lambda m, s, **k: (np.zeros(s.shape[1:], np.float32),) * 2)
+    cli.main(["read-sv", "--sv", str(tmp_path / "sv.zarr"), "--ckpt", "x", "--out", str(tmp_path / "ink.png"), "--device", "cpu", "--direction", "forward"])
+    assert len(opened) == 1
 
 
 @pytest.mark.parametrize("chunks", [(4, 8, 8), (1, 1, 1), (3, 5, 64), (128, 128, 128)])
@@ -370,3 +368,11 @@ def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, siz
     got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
     assert max(seen) <= size and sum(seen) == 18
     assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))
+
+
+def test_every_way_in_reads_the_same_number_of_tiles_at_once():
+    """The command line and the Python functions share one default; batch takes its lines through the same parser."""
+    for cmd in (["read-sv", "--sv", "s"], ["read-tifxyz", "--tifxyz", "t", "--zarr", "z"]):
+        assert cli.parser().parse_args([*cmd, "--ckpt", "c", "--out", "o"]).batch_size == infer.BATCH == 3
+    for f in (infer.read_slab, infer.find_direction):
+        assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH

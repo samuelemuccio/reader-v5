@@ -78,12 +78,16 @@ def open_array(path: str, level: int = 0):
     return z
 
 
+def is_set(zyx: np.ndarray) -> np.ndarray:
+    return np.isfinite(zyx).all(-1) & (zyx >= 0).all(-1) & (zyx > 0).any(-1)      # empty vertices are negative or all zero
+
+
 def load_mesh(folder: Path) -> tuple[np.ndarray, np.ndarray, dict]:
     if (folder / "unfinished").exists():
         raise SystemExit(f"{folder} mixes two meshes: the reader was stopped while it replaced one. Write it again with --refine-tifxyz")
     meta = json.loads((folder / "meta.json").read_text()) if (folder / "meta.json").exists() else {}
     zyx = np.stack([tifffile.imread(folder / f"{k}.tif").astype(np.float32) for k in "zyx"], -1)
-    ok = np.isfinite(zyx).all(-1) & (zyx >= 0).all(-1) & (zyx > 0).any(-1)      # empty vertices are negative or all zero
+    ok = is_set(zyx)
     if (folder / "mask.tif").exists():
         m = tifffile.imread(folder / "mask.tif")
         ok &= (m[..., 0] if m.ndim == 3 else m) > 0
@@ -266,9 +270,10 @@ def save_map(path: Path, m: np.ndarray) -> None:
         data.tofile(path)       # cv2.imwrite spoils names that are not ASCII on Windows
 
 
-def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=None) -> dict[bool, np.ndarray]:
+def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=None, keep=None) -> dict[bool, np.ndarray]:
     """Read, save the map(s), and return the focus offsets for each direction that was read.
-    stacks: one 21-layer stack per depth view; several views are averaged into one map."""
+    stacks: one 21-layer stack per depth view; several views are averaged into one map.
+    keep(name, make): see read_slab, the name says which of the readings of this command it is."""
     t = time.time()
     model = model or load_reader(args.ckpt, args.device, not args.plain)
     shape = next(iter(stacks.values())).shape
@@ -283,11 +288,12 @@ def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=Non
             todo = [False, True]
     else:
         todo = {"forward": [False], "reverse": [True], "both": [False, True]}[args.direction]
-    offsets, ink_area, out = {}, {}, Path(args.out)
+    offsets, ink_area, out, args.maps, args.others = {}, {}, Path(args.out), [], []
     for rev in todo:
         logit, dz = 0.0, 0.0
         for view, s in scaled.items():
-            maps = read_slab(model, s, reverse=rev, passes=args.passes, overlap=args.overlap, batch_size=args.batch_size, device=args.device, light=args.light)
+            maps = read_slab(model, s, reverse=rev, passes=args.passes, overlap=args.overlap, batch_size=args.batch_size, device=args.device, light=args.light,
+                             **({} if keep is None else {"keep": lambda turn, make: keep((view, rev, *turn), make)}))
             p, z = (cv2.resize(m, shape[:0:-1], interpolation=cv2.INTER_LINEAR) if m.shape != shape[1:] else m for m in maps)
             if len(scaled) == 1:
                 ink, dz = p, z * view
@@ -299,27 +305,44 @@ def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=Non
             ink, dz = np.where(ok, ink, 0), np.where(ok, dz, 0)
         dst = out.with_name(f"{out.stem}_{'reverse' if rev else 'forward'}{out.suffix}") if len(todo) > 1 else out
         save_map(dst, ink)
+        args.maps.append(dst)
         if args.save_offset:
-            tifffile.imwrite(dst.with_name(dst.stem + "_offset.tif"), dz.astype(np.float32))
+            args.others.append(dst.with_name(dst.stem + "_offset.tif"))
+            tifffile.imwrite(args.others[-1], dz.astype(np.float32))
         offsets[rev], ink_area[rev] = dz, float((ink > 0.5).mean())
         print(f"wrote {dst} ({time.time() - t:.0f} s)")
     return {rev: offsets[rev] for rev in sorted(offsets, key=ink_area.get, reverse=True)}      # the reading with more ink first
 
 
-def read_sv(args) -> None:
+def open_sv(args):
     arr = open_array(args.sv)
     if len(arr.shape) != 3 or arr.shape[0] > min(arr.shape[1:]):
         raise SystemExit(f"expected a volume of (layers, height, width), got {tuple(arr.shape)}")
     to_u8(np.empty(0, arr.dtype))       # refuses other types before the model loads
-    with ThreadPoolExecutor(1) as pool:       # the volume is read while the model loads
-        stack = pool.submit(lambda: to_u8(np.asarray(arr[:])))
-        model = load_reader(args.ckpt, args.device, not args.plain)
-        read(args, {1.0: stack.result()}, None, model)
+    return arr
 
 
-def read_tifxyz(args) -> None:
-    folder = Path(args.tifxyz)
-    zyx, ok, meta = load_mesh(folder)
+def load_sv(args, views=None, wrap=lambda arr: arr, arr=None) -> tuple:
+    arr = open_sv(args) if arr is None else arr
+    return {1.0: to_u8(np.asarray(wrap(arr)[tuple(slice(0, n) for n in arr.shape)]))}, None, None
+
+
+def read_sv(args, page=None, model=None, keep=None) -> None:
+    if page is None:
+        arr = open_sv(args)
+        with ThreadPoolExecutor(1) as pool:       # the volume is read while the model loads
+            page = pool.submit(load_sv, args, arr=arr)
+            model = load_reader(args.ckpt, args.device, not args.plain)
+            page = page.result()
+    read(args, *page[:2], model, keep)
+
+
+def load_tifxyz(args, views=None, wrap=lambda arr: arr) -> tuple:
+    """The layers of every view, the filled pixels of the page, and the mesh they come from."""
+    zyx, ok, meta = load_mesh(Path(args.tifxyz))
+    if args.move:
+        zyx[ok] += args.move * mesh_normals(zyx, ok)[ok]
+        ok &= is_set(zyx)
     f = 2 ** args.level                 # every level halves the scan, voxel centres included
     zyx[ok] = (zyx[ok] + 0.5) / f - 0.5
     nrm = mesh_normals(zyx, ok)
@@ -334,7 +357,13 @@ def read_tifxyz(args) -> None:
         up = min(max(up, 1), 20)
     big = upsample_mesh(zyx, nrm, ok, up)
     print(f"sampling {big[2].shape[0]} x {big[2].shape[1]} px from {args.zarr}")
-    offsets = read(args, sample_layers(open_array(args.zarr, args.level), *big, views=tuple(dict.fromkeys(args.view))), big[2])
+    return sample_layers(wrap(open_array(args.zarr, args.level)), *big, views=tuple(dict.fromkeys(views or args.view))), big[2], (zyx, nrm, ok, meta, f)
+
+
+def read_tifxyz(args, page=None, model=None, keep=None) -> None:
+    folder = Path(args.tifxyz)
+    stacks, filled, (zyx, nrm, ok, meta, f) = page or load_tifxyz(args)
+    offsets = read(args, {v: stacks[v] for v in dict.fromkeys(args.view)}, filled, model, keep)
     if args.refine_tifxyz:
         rev, dz = next(iter(offsets.items()))
         if len(offsets) > 1:
@@ -359,6 +388,7 @@ def read_tifxyz(args) -> None:
             for name in names:
                 os.replace(Path(tmp) / name, dst / name)
             (dst / "unfinished").unlink()
+        args.others = [*getattr(args, "others", []), *(dst / name for name in MESH)]        # a mask that is not there is part of the result
         print(f"wrote {dst} (median shift {np.median(np.abs(dz[ok])) * f:.2f} voxels)")
 
 
@@ -396,12 +426,12 @@ def positive(text: str) -> float:
     return float(text)
 
 
-def main(argv: list[str] | None = None) -> None:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="reader-v5", description="Reader V5: ink reader for 8 to 9.4 um scans of the Herculaneum scrolls")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("read-sv", help="read a rendered surface volume (OME-Zarr, layers along the surface normal)")
     a.add_argument("--sv", required=True)
-    a.set_defaults(run=read_sv)
+    a.set_defaults(run=read_sv, load=load_sv, view=[1.0])
     b = sub.add_parser("read-tifxyz", help="read straight from a tifxyz mesh and a scan volume")
     b.add_argument("--tifxyz", required=True, help="folder with x.tif, y.tif, z.tif")
     b.add_argument("--zarr", required=True, help="scan volume, local path or URL")
@@ -409,7 +439,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--view", type=positive, nargs="+", default=[1.0], help="depth between two layers, in voxels; 0.5 to 0.75 keeps to one sheet where sheets are packed tightly, several values are averaged")
     b.add_argument("--refine-tifxyz", help="also save the mesh moved onto the sheet by the auto-focus")
     b.add_argument("--upsample", type=int, help="pixels per mesh step (default: from meta.json)")
-    b.set_defaults(run=read_tifxyz)
+    b.add_argument("--move", type=float, default=0.0, help="move the mesh this many voxels of level 0 along its normal before reading; negative values go to the other side")
+    b.set_defaults(run=read_tifxyz, load=load_tifxyz)
     for p in (a, b):
         p.add_argument("--ckpt", required=True, help="reader-v5.pt")
         p.add_argument("--out", required=True, help="ink map to write (.tif, .png or .jpg)")
@@ -423,15 +454,35 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--batch-size", type=int, default=BATCH, help=f"tiles read at once; fewer need less card memory, 1 is much slower (default: {BATCH})")
         p.add_argument("--device", help="cuda or cpu (default: the GPU when PyTorch sees one)")
         p.add_argument("--save-offset", action="store_true", help="also save the auto-focus offset map, in layers of the volume (read-sv) or voxels of the scan (read-tifxyz)")
-    args = ap.parse_args(argv)
+    c = sub.add_parser("batch", help="many readings in one go: one surface with many settings, many surfaces, or both",
+                       epilog="Every other option goes in front of every line of the file, for example --tifxyz, --zarr and --ckpt.")
+    c.add_argument("file", help="text file, one reading per line, with the options of read-sv or read-tifxyz")
+    c.add_argument("--folder", required=True, help="where the maps and the contact sheet go; the same call goes on where it was interrupted")
+    c.add_argument("--keep", action="store_true", help="keep the downloaded pieces and the readings for the next batch in this folder")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = parser()
+    args, common = ap.parse_known_args(argv)
+    if args.cmd == "batch":
+        from .batch import batch
+
+        return batch(args, common)
+    if common:
+        ap.error("unrecognized arguments: " + " ".join(common))
     check_names(args)
+    set_device(args)
+    args.run(args)
+
+
+def set_device(args) -> None:
     if args.device is None:
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
         if args.device == "cpu":
             print("PyTorch sees no GPU, reading on the CPU. This is slow; see pytorch.org for the CUDA build.")
     if args.device.startswith("cuda:"):
         torch.cuda.set_device(args.device)      # the kernels are compiled for the current GPU
-    args.run(args)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,40 @@ Start with one plain run. Then go through these steps, change one thing at a tim
 
 Trust the strokes that stay in the same place from run to run. With `read-sv`, steps 1, 2, 6 and 7 work the same way.
 
+### Try many settings, or read many sheets, in one go
+
+Write one reading per line, with the same options as above, in a text file:
+
+```
+--direction both
+--direction forward --scale 1.2
+--direction forward --view 0.5 0.6 0.75
+--direction forward --move 3
+--direction forward --scale 1.2 --passes 4
+```
+
+```bash
+reader-v5 batch settings.txt --folder tries --keep --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt reader-v5.pt
+```
+
+- `tries/` gets the maps, numbered like the lines, and `sheet.png`, all of them small with their settings below. You choose.
+- The model loads once per call, and the lines share the downloaded pieces of the scan and the readings they have in common. The maps are
+  the ones the single commands give, in much less time.
+- Look, add lines at the end of the file and run the same command again: only the new lines are read. It also goes on after an
+  interruption. One batch at a time can work in a folder.
+- `--keep` leaves the downloaded pieces and the finished readings in `tries/work` for the next call. Leave it out of the last one to get
+  the space back.
+- For many sheets put `--tifxyz` (and `--zarr`, or `--sv`) in each line instead. Keep sheets that lie close together on lines that follow
+  each other: a piece of the scan stays until the sheet after it is read, so neighbours download it once. Without `--keep` the pieces of
+  three sheets at most are on disk.
+- A map is made again when one of its files is missing or was changed, or when the mesh, the checkpoint, the reader itself or the scan has changed. On a
+  local scan that means the size or the time of the chunks under the sheet, so a chunk replaced by one with the same size and time is not
+  noticed. Online, only the files that describe the scan (`.zarray`, `.zattrs`, `zarr.json`) are asked for their ETag and date: **a chunk
+  replaced on the server while these files stay the same is not noticed.** Use a new `--folder` then. If the server does not answer, refuses
+  one of them or gives no ETag and no date, nothing kept from that scan is used and its lines are read again at every call.
+- `--move 3` reads the mesh moved by 3 voxels along its normal, for step 5.
+- A line cannot read a mesh that another line writes with `--refine-tifxyz`. Use two calls, each with its own file of lines.
+
 A good final run on an 8 to 9.4 µm scan:
 
 ```bash
