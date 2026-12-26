@@ -9,7 +9,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import scipy.ndimage as ndi
+import scipy      # scipy.ndimage takes half a second to load and read-sv never needs it, so it loads on first use
 import tifffile
 import torch
 import zarr
@@ -57,7 +57,7 @@ def fill_empty(zyx: np.ndarray, ok: np.ndarray) -> np.ndarray:
     """Empty vertices take the nearest real one, so nothing next to an edge or a hole is mixed with an empty value."""
     if ok.all() or not ok.any():
         return zyx
-    return zyx[tuple(ndi.distance_transform_edt(~ok, return_distances=False, return_indices=True))]
+    return zyx[tuple(scipy.ndimage.distance_transform_edt(~ok, return_distances=False, return_indices=True))]
 
 
 def mesh_normals(zyx: np.ndarray, ok: np.ndarray) -> np.ndarray:
@@ -72,10 +72,10 @@ def mesh_normals(zyx: np.ndarray, ok: np.ndarray) -> np.ndarray:
 def upsample_mesh(zyx, nrm, ok, up: int):
     if up == 1:
         return zyx, nrm, ok
-    big = lambda a: np.stack([ndi.zoom(a[..., k], up, order=1) for k in range(3)], -1)
+    big = lambda a: np.stack([scipy.ndimage.zoom(a[..., k], up, order=1) for k in range(3)], -1)
     n = big(fill_empty(nrm, ok))
     size = np.linalg.norm(n, axis=-1, keepdims=True)
-    return big(fill_empty(zyx, ok)), np.where(size > 1e-6, n / np.maximum(size, 1e-6), 0), ndi.zoom(ok.astype(np.float32), up, order=1) > 0.999
+    return big(fill_empty(zyx, ok)), np.where(size > 1e-6, n / np.maximum(size, 1e-6), 0), scipy.ndimage.zoom(ok.astype(np.float32), up, order=1) > 0.999
 
 
 def load_box(arr, lo, hi) -> np.ndarray:
@@ -115,7 +115,7 @@ def sample_layers(arr, zyx: np.ndarray, nrm: np.ndarray, ok: np.ndarray, block: 
             for d in range(LAYERS):
                 q = np.clip((p - lo + (d - half) * v * n).T, 0, top)
                 layer = np.zeros(m.shape, np.uint8)
-                layer[m] = np.clip(np.round(ndi.map_coordinates(ct, q, order=1, mode="nearest")), 0, 255)
+                layer[m] = np.clip(np.round(scipy.ndimage.map_coordinates(ct, q, order=1, mode="nearest")), 0, 255)
                 out[v][d][at] = layer
 
     with ThreadPoolExecutor(16) as pool:      # mostly waiting for downloads
@@ -140,11 +140,11 @@ def save_map(path: Path, m: np.ndarray) -> None:
         raise SystemExit(f"could not write {path}")
 
 
-def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None) -> dict[bool, np.ndarray]:
+def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None, model=None) -> dict[bool, np.ndarray]:
     """Read, save the map(s), and return the focus offsets for each direction that was read.
     stacks: one 21-layer stack per depth view; several views are averaged into one map."""
     t = time.time()
-    model = load_reader(args.ckpt, args.device, not args.plain)
+    model = model or load_reader(args.ckpt, args.device, not args.plain)
     shape = next(iter(stacks.values())).shape
     scaled = {v: rescale(s, args.voxel_um, args.scale) for v, s in stacks.items()}
     if args.direction == "auto":
@@ -161,7 +161,7 @@ def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None) -> dict[b
     for rev in todo:
         logit, dz = 0.0, 0.0
         for view, s in scaled.items():
-            maps = read_slab(model, s, reverse=rev, passes=args.passes, overlap=args.overlap, batch_size=args.batch_size, device=args.device)
+            maps = read_slab(model, s, reverse=rev, passes=args.passes, overlap=args.overlap, batch_size=args.batch_size, device=args.device, light=args.light)
             p, z = (cv2.resize(m, shape[:0:-1], interpolation=cv2.INTER_LINEAR) if m.shape != shape[1:] else m for m in maps)
             if len(scaled) == 1:
                 ink, dz = p, z * view
@@ -184,7 +184,11 @@ def read_sv(args) -> None:
     arr = open_array(args.sv)
     if len(arr.shape) != 3 or arr.shape[0] > min(arr.shape[1:]):
         raise SystemExit(f"expected a volume of (layers, height, width), got {tuple(arr.shape)}")
-    read(args, {1.0: to_u8(np.asarray(arr[:]))}, None)
+    to_u8(np.empty(0, arr.dtype))       # refuses other types before the model loads
+    with ThreadPoolExecutor(1) as pool:       # the volume is read while the model loads
+        stack = pool.submit(lambda: to_u8(np.asarray(arr[:])))
+        model = load_reader(args.ckpt, args.device, not args.plain)
+        read(args, {1.0: stack.result()}, None, model)
 
 
 def read_tifxyz(args) -> None:
@@ -211,7 +215,7 @@ def read_tifxyz(args) -> None:
             print(f"moving the mesh with the {'reverse' if rev else 'forward'} reading, which shows more ink")
         w = ok.astype(np.float32)
         dz = cv2.resize(dz.astype(np.float32), ok.shape[::-1], interpolation=cv2.INTER_AREA)
-        dz = ndi.gaussian_filter(dz * w, 1.2) / np.maximum(ndi.gaussian_filter(w, 1.2), 1e-6)
+        dz = scipy.ndimage.gaussian_filter(dz * w, 1.2) / np.maximum(scipy.ndimage.gaussian_filter(w, 1.2), 1e-6)
         new = zyx.copy()
         new[ok] += (-1 if rev else 1) * dz[ok][:, None] * nrm[ok]
         new[ok] = (new[ok] + 0.5) * f - 0.5
@@ -253,6 +257,7 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--scale", type=positive, default=1.0, help="read the page larger or smaller; 1.2 can separate soft letters better")
         p.add_argument("--passes", type=int, default=1, choices=[1, 4, 8], help="also read turned and mirrored copies")
         p.add_argument("--overlap", type=float, default=0.5)
+        p.add_argument("--light", action="store_true", help="read on two staggered grids and ignore --overlap; faster on large pages, and the map differs slightly")
         p.add_argument("--plain", action="store_true", help="read with the network as it was published, without the faster CUDA kernels")
         p.add_argument("--batch-size", type=int, default=BATCH, help=f"tiles read at once; fewer need less card memory, 1 is much slower (default: {BATCH})")
         p.add_argument("--device", help="cuda or cpu (default: the GPU when PyTorch sees one)")
