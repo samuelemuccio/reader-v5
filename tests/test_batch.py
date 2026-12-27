@@ -403,6 +403,19 @@ def test_two_lines_cannot_write_the_same_file(tmp_path, scene, monkeypatch, line
     assert state["calls"] == 0
 
 
+def test_a_folder_never_mixes_two_batch_sizes(tmp_path, scene, monkeypatch):
+    """The batch size changes the last digits of a map, so a resume with another one reads every line again."""
+    scan, mesh, ckpt, _, _ = scene
+    fake_reader(monkeypatch)
+    sizes, real = [], infer._read_once
+    monkeypatch.setattr(infer, "_read_once", lambda model, stack, overlap, batch_size, *rest: sizes.append(batch_size) or real(model, stack, overlap, batch_size, *rest))
+    job, out = write_job(tmp_path / "jobs.txt", ["--direction forward", "--direction forward --move 2"]), tmp_path / "out"
+    for size, read in (("6", [6, 6]), ("6", []), ("3", [3, 3])):
+        sizes.clear()
+        run_batch(job, out, scan, mesh, ckpt, ["--batch-size", size])
+        assert sizes == read
+
+
 def test_a_missing_offset_is_made_again(tmp_path, scene, monkeypatch):
     scan, mesh, ckpt, _, _ = scene
     fake_reader(monkeypatch)
