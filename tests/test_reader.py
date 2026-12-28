@@ -322,16 +322,57 @@ def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
     assert waits == ([1, 3, 10, 30] if again else [])
 
 
-def test_every_way_in_reads_the_same_number_of_tiles_at_once(monkeypatch):
-    """The command line and the Python function share one default."""
-    seen = []
-    for name in ("read_sv", "read_tifxyz"):
-        monkeypatch.setattr(cli, name, lambda args: seen.append(args.batch_size))
-    for cmd in (["read-sv", "--sv", "s"], ["read-tifxyz", "--tifxyz", "t", "--zarr", "z"]):
-        cli.main([*cmd, "--ckpt", "c", "--out", "o", "--device", "cpu"])
-    assert seen == [infer.BATCH] * 2 == [3, 3]
-    for f in (infer.read_slab, infer.find_direction):
-        assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH
+def test_errors_that_come_in_a_group_are_judged_one_by_one(monkeypatch):
+    class Group(Exception):         # zarr reads the pieces of a shard together and raises an ExceptionGroup, which Python 3.10 has not
+        def __init__(self, *errors):
+            self.exceptions = errors
+
+    class Broken:
+        def __init__(self, error):
+            self.error = error
+        def __getitem__(self, at):
+            raise self.error
+
+    drop, waits = ConnectionError("server disconnected"), []
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    for error, again in ((Group(drop), True), (Group(Group(drop), TimeoutError()), True), (Group(drop, ValueError("cannot decode")), False), (Group(), False)):
+        waits.clear()
+        with pytest.raises(Group):
+            cli.load_box(Broken(error), (0, 0, 0), (5, 5, 5))
+        assert waits == ([1, 3, 10, 30] if again else [])
+
+
+def test_the_table_of_a_sharded_scan_is_fetched_once():
+    from zarr.abc.store import SuffixByteRequest
+    from zarr.storage import MemoryStore, WrapperStore
+    asked = []
+
+    class Counting(WrapperStore):
+        async def get(self, key, prototype, byte_range=None):
+            if isinstance(byte_range, SuffixByteRequest):
+                asked.append(key)
+                if len(asked) == 1:
+                    raise ConnectionError("dropped")
+            return await super().get(key, prototype, byte_range)
+
+    level, store = np.random.default_rng(0).integers(0, 255, (32, 32, 32), np.uint8), MemoryStore()
+    zarr.create_array(store, data=level, chunks=(8, 8, 8), shards=(16, 16, 32))
+    scan = zarr.open(cli.Tables(Counting(store)), mode="r")
+    with pytest.raises(ConnectionError):
+        scan[:8, :8, :8]        # a dropped table is not kept
+    pieces = [scan[z:z + 8, y:y + 8, x:x + 8] for z in range(0, 32, 8) for y in range(0, 32, 8) for x in range(0, 32, 8)]
+    assert np.array_equal(np.stack(pieces).reshape(4, 4, 4, 8, 8, 8).transpose(0, 3, 1, 4, 2, 5).reshape(level.shape), level)
+    assert np.array_equal(scan[:], level) and len(asked) == 5 and len(set(asked)) == 4
+
+
+def test_a_surface_volume_is_opened_once(tmp_path, monkeypatch):
+    zarr.save_array(str(tmp_path / "sv.zarr"), np.full((21, 40, 40), 9, np.uint8))
+    opened, real = [], cli.open_array
+    monkeypatch.setattr(cli, "open_array", lambda *a: opened.append(a) or real(*a))
+    monkeypatch.setattr(cli, "load_reader", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "read_slab", lambda m, s, **k: (np.zeros(s.shape[1:], np.float32),) * 2)
+    cli.main(["read-sv", "--sv", str(tmp_path / "sv.zarr"), "--ckpt", "x", "--out", str(tmp_path / "ink.png"), "--device", "cpu", "--direction", "forward"])
+    assert len(opened) == 1
 
 
 @pytest.mark.parametrize("chunks", [(4, 8, 8), (1, 1, 1), (3, 5, 64), (128, 128, 128)])
@@ -370,3 +411,11 @@ def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, siz
     got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
     assert max(seen) <= size and sum(seen) == 18
     assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))
+
+
+def test_every_way_in_reads_the_same_number_of_tiles_at_once():
+    """The command line and the Python functions share one default; batch takes its lines through the same parser."""
+    for cmd in (["read-sv", "--sv", "s"], ["read-tifxyz", "--tifxyz", "t", "--zarr", "z"]):
+        assert cli.parser().parse_args([*cmd, "--ckpt", "c", "--out", "o"]).batch_size == infer.BATCH == 3
+    for f in (infer.read_slab, infer.find_direction):
+        assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH

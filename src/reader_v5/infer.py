@@ -160,18 +160,19 @@ def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: i
 
 
 def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, passes: int = 1, overlap: float = 0.5,
-              batch_size: int = BATCH, device: str = "cuda", light: bool = False) -> tuple[np.ndarray, np.ndarray]:
+              batch_size: int = BATCH, device: str = "cuda", light: bool = False, keep=lambda turn, make: make()) -> tuple[np.ndarray, np.ndarray]:
     """Read a (layers, H, W) stack. Returns the ink map (0 to 1) and the focus offset in layers.
 
     passes=4 or 8 also reads turned and mirrored copies and keeps the consensus.
     light=True uses two staggered grids (see LIGHT) and ignores overlap; the map differs slightly.
+    keep(turn, make) may return a copy it kept of make(), the reading of one turned or mirrored page.
     """
     s = centre_layers(stack[::-1] if reverse else stack)
     views = {1: [(0, False)], 4: [(0, False), (1, False), (0, True), (1, True)], 8: [(k, m) for m in (False, True) for k in range(4)]}[passes]
     inks, offs = [], []
     for k, mirror in views:
-        v = np.ascontiguousarray(np.rot90(s[:, :, ::-1] if mirror else s, k, axes=(1, 2))) if k or mirror else s      # reversed layers need no copy, 21 bytes a pixel
-        for out, m in zip((inks, offs), _read_once(model, v, overlap, batch_size, device, light)):
+        page = lambda: np.ascontiguousarray(np.rot90(s[:, :, ::-1] if mirror else s, k, axes=(1, 2))) if k or mirror else s      # reversed layers need no copy, 21 bytes a pixel
+        for out, m in zip((inks, offs), keep((k, mirror), lambda: _read_once(model, page(), overlap, batch_size, device, light))):
             m = np.rot90(m, -k)
             out.append(np.ascontiguousarray(m[:, ::-1] if mirror else m))
     if passes == 1:
