@@ -140,4 +140,7 @@ Code MIT. Weights CC BY-NC 4.0, because part of the training labels carry that l
 data (CC BY-NC 4.0). The PHerc1447 pages in the tables use surfaces from
 [Youssef Nader's 1447 set](https://huggingface.co/datasets/YoussefMoNader/ink-8um-pherc1447-surfaces).
 
+The sampler that fetches each chunk of the scan once is by Ricardo Macêdo, from [sheetstream](https://github.com/ricardokraft11/sheetstream)
+(MIT, see [LICENSE-sheetstream](LICENSE-sheetstream)).
+
 Author: Domenico Russo.
