@@ -11,6 +11,11 @@ from .network import LAYERS, ReaderV5
 
 TILE = 384
 BATCH = 3      # tiles read at once; 6 takes 1.7 times the card memory, and was 3% faster on one card and 3% slower on another
+# Light reading: the readings that forward mixes cover the page once, on two grids (overlap, start of the grid) shifted by half a
+# step, so that the tile borders of one grid fall inside the tiles of the other.
+# The grid with the planar reader comes first, because that reader needs the largest blocks of card memory.
+LIGHT = ((("focused", "planar"), 128, 0), (("plain",), 128, 128))
+
 
 
 def _scaling(patch: np.ndarray) -> tuple:
@@ -66,8 +71,8 @@ def centre_layers(stack: np.ndarray) -> np.ndarray:
     return stack[i[0] : i[-1] + 1] if d >= LAYERS and i[0] >= 0 and i[-1] < d else stack[np.clip(i, 0, d - 1)]
 
 
-def _starts(size: int, stride: int) -> list[int]:
-    s = list(range(0, max(1, size - TILE + 1), stride))
+def _starts(size: int, stride: int, first: int = 0) -> list[int]:
+    s = ([0] if first else []) + list(range(first, max(1, size - TILE + 1), stride))
     return s if s[-1] + TILE >= size else s + [size - TILE]
 
 
@@ -89,13 +94,17 @@ def _amp(device: str):
 
 
 @torch.inference_mode()
-def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: int, device: str) -> tuple[np.ndarray, np.ndarray]:
+def _sweep(run, stack: np.ndarray, stride: int, first: int, batch_size: int, device: str, rim: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read every filled tile with run(x) -> (value, offset or None) and sum the tiles under the window. Returns both sums and the sum of the windows.
+
+    rim: a tile that holds papyrus only this close to its border is left to its neighbours."""
     _, h, w = stack.shape
     pad = ((0, 0), (0, max(0, TILE - h)), (0, max(0, TILE - w)))
     s = np.pad(stack, pad, mode="reflect") if pad[1][1] or pad[2][1] else stack
-    stride = max(32, int(round(TILE * (1 - overlap))))
     cut = lambda y, x: s[:, y : y + TILE, x : x + TILE]
-    tiles = [(y, x) for y in _starts(s.shape[1], stride) for x in _starts(s.shape[2], stride) if _filled(cut(y, x))]
+    inner = lambda a, size: slice(a + rim * (a > 0), a + TILE - rim * (a + TILE < size))
+    tiles = [(y, x) for y in _starts(s.shape[1], stride, first) for x in _starts(s.shape[2], stride, first)
+             if _filled(s[:, inner(y, s.shape[1]), inner(x, s.shape[2])])]
     ink, dz, weight = (np.zeros(s.shape[1:], np.float32) for _ in range(3))
     win = _window()
     batches = [tiles[i : i + batch_size] for i in range(0, len(tiles), batch_size)]
@@ -104,10 +113,11 @@ def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: i
     def add(b, p, o, done):
         if done:
             done.synchronize()
-        for (y, x), pj, oj in zip(b, p.numpy(), o.numpy()):
+        for j, (y, x) in enumerate(b):
             at = np.s_[y : y + TILE, x : x + TILE]
-            ink[at] += pj * win
-            dz[at] += oj * win
+            ink[at] += p[j].numpy() * win
+            if o is not None:
+                dz[at] += o[j].numpy() * win
             weight[at] += win
 
     running = []        # batches the GPU still works on while the previous one is added to the map
@@ -118,29 +128,50 @@ def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: i
             if k + 4 < len(batches):
                 waiting.append(pool.submit(prepare, batches[k + 4]))
             with _amp(device):
-                logit, off = model(x_in)
-            p, o = (m[:, 0].to("cpu", non_blocking=True) for m in (torch.sigmoid(logit.float()), off.float()))
+                out = run(x_in)
+            p, o = (None if m is None else m[:, 0].float().to("cpu", non_blocking=True) for m in out)
             running.append((b, p, o, torch.cuda.current_stream(x_in.device).record_event() if x_in.is_cuda else None))
             if len(running) > 1:
                 add(*running.pop(0))
         for r in running:
             add(*r)
-    weight = np.maximum(weight, 1e-6)
-    return (ink / weight)[:h, :w], (dz / weight)[:h, :w]
+    return ink[:h, :w], dz[:h, :w], weight[:h, :w]
+
+
+def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: int, device: str, light: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    if not light:
+        def whole(x):
+            logit, off = model(x)
+            return torch.sigmoid(logit.float()), off
+
+        ink, dz, weight = _sweep(whole, stack, max(32, int(round(TILE * (1 - overlap)))), 0, batch_size, device)
+        weight = np.maximum(weight, 1e-6)
+        return ink / weight, dz / weight
+    logit, dz, seen = np.zeros(stack.shape[1:], np.float32), 0.0, True
+    for names, common, first in LIGHT:
+        ink, off, weight = _sweep(lambda x: model.part(names, x), stack, TILE - common, first, batch_size, device, common // 2)
+        seen = seen & (weight > 0)
+        np.maximum(weight, 1e-12, out=weight)       # the corners of the page weigh 1e-8
+        logit += np.divide(ink, weight, out=ink)
+        dz = dz + np.divide(off, weight, out=off)
+    ink = torch.from_numpy(logit).sigmoid_().numpy()
+    ink[~seen] = 0
+    return ink, dz
 
 
 def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, passes: int = 1, overlap: float = 0.5,
-              batch_size: int = BATCH, device: str = "cuda") -> tuple[np.ndarray, np.ndarray]:
+              batch_size: int = BATCH, device: str = "cuda", light: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Read a (layers, H, W) stack. Returns the ink map (0 to 1) and the focus offset in layers.
 
     passes=4 or 8 also reads turned and mirrored copies and keeps the consensus.
+    light=True uses two staggered grids (see LIGHT) and ignores overlap; the map differs slightly.
     """
     s = centre_layers(stack[::-1] if reverse else stack)
     views = {1: [(0, False)], 4: [(0, False), (1, False), (0, True), (1, True)], 8: [(k, m) for m in (False, True) for k in range(4)]}[passes]
     inks, offs = [], []
     for k, mirror in views:
         v = np.ascontiguousarray(np.rot90(s[:, :, ::-1] if mirror else s, k, axes=(1, 2))) if k or mirror else s      # reversed layers need no copy, 21 bytes a pixel
-        for out, m in zip((inks, offs), _read_once(model, v, overlap, batch_size, device)):
+        for out, m in zip((inks, offs), _read_once(model, v, overlap, batch_size, device, light)):
             m = np.rot90(m, -k)
             out.append(np.ascontiguousarray(m[:, ::-1] if mirror else m))
     if passes == 1:

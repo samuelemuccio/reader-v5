@@ -302,7 +302,7 @@ def _swap(k, m: nn.Module) -> None:
 def accelerate(model: net.ReaderV5) -> net.ReaderV5:
     """Changes the model in place. It then only reads, cannot be trained, and must stay on the GPU it is on."""
     _swap(compile_kernels(), model)
-    for name in ("forward", "side"):
+    for name in ("forward", "part", "side"):
         fn = getattr(model, name)
 
         @functools.wraps(fn)

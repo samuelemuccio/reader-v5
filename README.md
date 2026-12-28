@@ -67,6 +67,9 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
 ```
 
 - **Scans:** made for 8 to 9.4 µm scans. On a 2.4 µm scan add `--level 2`, which reads its 9.6 µm level.
+- **In a hurry:** `--light` reads on two staggered grids. On large volumes on your own disk it takes about two thirds of the normal time.
+  On small pages, or when the download takes most of the time, it saves little. The picture is close to the normal one but
+  not the same, so check anything that matters with the normal reading.
 - **Compressed scans:** the [volcomp copies](https://dl.ash2txt.org/community-uploads/forrest/volcomp/) by Forrest need the
   `volcomp-zarr` package from [volume-compressor](https://github.com/SuperOptimizer/volume-compressor/tree/HEAD/python).
 - **The original network:** on an NVIDIA GPU the commands run it with faster kernels, and a grey level can round differently. `--plain`

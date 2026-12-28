@@ -356,6 +356,18 @@ class ReaderV5(nn.Module):
         ink = self.w_volumetric * v + (1 - self.w_volumetric) * planar
         return ink, 0.5 * (dz_v + dz_p)
 
+    def part(self, names: tuple[str, ...], x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The share of forward that comes from these readings ("plain", "focused", "planar"). The shares and the offsets add up to forward."""
+        v, ink, dz = self.w_volumetric, 0.0, None
+        if "plain" in names:
+            ink = v * self.w_plain * self.volumetric(x[:, :, 2:18]).float()
+        # the planar reader first, as in forward
+        for name, focus, reader, w in (("planar", self.focus_planar, self.planar, 1 - v), ("focused", self.focus_volumetric, self.volumetric, v * (1 - self.w_plain))):
+            if name in names:
+                focused, off, _ = focus(x)
+                ink, dz = ink + w * reader(focused).float(), 0.5 * off + (0 if dz is None else dz)
+        return ink, dz
+
     def side(self, x: torch.Tensor) -> torch.Tensor:
         """Logit for 'the recto faces up' for each patch."""
         return 0.5 * (self.focus_volumetric.offset_and_side(x)[1].float() + self.focus_planar.offset_and_side(x)[1].float())
